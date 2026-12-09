@@ -60,8 +60,51 @@ jobs:
           sudo -u tester -H bash -c 'cd ~/sylenara && ./install.sh --update --yes --no-login-screen' | tee /tmp/update.log
           grep -qi "up to date" /tmp/update.log
 
+
+  # Someone who has not updated yet: the installer of the release before the latest (what they have) with today's
+  # packages, then what the new shell does when it first starts (its Hyprland block brought up to date)
+  upgrade:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 120
+    steps:
+      - name: A clean Arch with a user
+        run: |
+          pacman -Syu --noconfirm --needed git sudo python github-cli
+          pacman-key --init
+          useradd -m tester
+          echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/tester
+
+      - name: The release before the latest
+        run: |
+          prev="$(git ls-remote --tags --refs --sort=-v:refname https://github.com/iMacnucintosh/sylenara-shell.git 'v0.*' | sed -n 2p)"
+          prev="${prev##*/}"
+          echo "previous release: $prev"
+          echo "PREV=$prev" >> "$GITHUB_ENV"
+          sudo -u tester git clone --quiet --depth 1 --branch "$prev" https://github.com/iMacnucintosh/sylenara-shell.git /home/tester/sylenara
+
+      - name: Install with its installer
+        run: sudo -u tester -H bash -c 'cd ~/sylenara && ./install.sh --yes --no-login-screen --skip zen --verbose'
+
+      - name: The new shell's first start
+        run: |
+          set -x
+          pacman -Q sylenara-shell-git
+          new="$(pacman -Q sylenara-shell-git | awk '{print $2}' | cut -d. -f1-3)"
+          sudo -u tester -H python3 /etc/xdg/quickshell/sylenara/scripts/setup-hyprland.py --refresh "$new" | tee /dev/stderr | grep -qE '"(done|already)"'
+          grep -q 'border_size = 0' /home/tester/.config/hypr/hyprland.lua
+          sudo -u tester -H python3 /etc/xdg/quickshell/sylenara/scripts/setup-hyprland.py --check | grep -q '"already"'
+          # The installed (new) installer has nothing left to do
+          sudo -u tester -H bash -c 'cd /etc/xdg/quickshell/sylenara && python3 scripts/installer.py --update --yes --no-login-screen' | tee /tmp/update.log
+          grep -qi "up to date" /tmp/update.log
+
+  report:
+    needs: [install, upgrade]
+    if: always() && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
       - name: Report a failure
-        if: failure() && github.event_name != 'pull_request'
+        if: contains(needs.*.result, 'failure')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -72,11 +115,11 @@ jobs:
           else
             gh label create install-failed --repo "$GITHUB_REPOSITORY" --color B60205 --description "Installing on a clean Arch failed" 2>/dev/null || true
             gh issue create --repo "$GITHUB_REPOSITORY" --label install-failed --title "Installing on a clean Arch failed" \
-              --body "./install.sh --yes on a clean Arch failed: $RUN"
+              --body "Installing (or updating from the previous release) on a clean Arch failed: $RUN"
           fi
 
       - name: Close the failure report
-        if: success() && github.event_name != 'pull_request'
+        if: "!contains(needs.*.result, 'failure')"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
