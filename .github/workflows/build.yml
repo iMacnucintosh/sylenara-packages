@@ -17,6 +17,7 @@ concurrency:
 
 permissions:
   contents: write
+  issues: write
 
 jobs:
   build:
@@ -27,7 +28,7 @@ jobs:
       - name: Tools
         run: pacman -Syu --noconfirm --needed git github-cli jq python
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Current repository
         env:
@@ -58,3 +59,30 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/publish.sh repo new-state.json
+
+      # A build that fails leaves an open issue (one: later failures comment on it), so it does not go unnoticed;
+      # the next build that works closes it
+      - name: Report a failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          open="$(gh issue list --repo "$GITHUB_REPOSITORY" --label build-failed --state open --json number -q '.[0].number' || true)"
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "It failed again: $RUN"
+          else
+            gh label create build-failed --repo "$GITHUB_REPOSITORY" --color B60205 --description "The package build failed" 2>/dev/null || true
+            gh issue create --repo "$GITHUB_REPOSITORY" --label build-failed --title "The package build failed" \
+              --body "The build of the packages failed: $RUN. Until a build works the repository keeps serving the last good packages."
+          fi
+
+      - name: Close the failure report
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          for n in $(gh issue list --repo "$GITHUB_REPOSITORY" --label build-failed --state open --json number -q '.[].number' || true); do
+            gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Building again: $RUN"
+          done
