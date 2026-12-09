@@ -8,7 +8,8 @@ in the AUR and, for a -git package, the commit its source points at) plus the ve
 to (Qt: the plugin, Seeker, Things and Veo use its private API; Python: compiled modules; any other name is a package
 of Arch whose sonames it links, as `libsndio.so=9`). A package is built when its fingerprint changed; it runs inside the
 build container, so the versions are those Arch has today. A rebuild that keeps the version gets a higher pkgrel
-(build.sh), so pacman offers it to those who have the old one.
+(build.sh), so pacman offers it to those who have the old one. A package may list "mirrors" (URL prefix → mirror):
+its source is read from them when its own server does not answer; if none does, the package keeps its last build.
 """
 from __future__ import annotations
 
@@ -41,7 +42,21 @@ def latest_tag(repo: str) -> str:
     return m.group(1)
 
 
-def aur_fingerprint(name: str) -> str:
+def head(url: str, ref: str, mirrors: dict[str, str]) -> str | None:
+    """The commit ref points at in a git repo, asking its mirrors when the repo does not answer."""
+    urls = [url] + [to + url[len(src):] for src, to in mirrors.items() if url.startswith(src)]
+    for u in urls:
+        try:
+            out = subprocess.run(["git", "ls-remote", u, ref], capture_output=True, text=True, timeout=60).stdout
+        except subprocess.TimeoutExpired:
+            continue
+        if out.split():
+            return out.split()[0][:12]
+    return None
+
+
+def aur_fingerprint(name: str, mirrors: dict[str, str]) -> str | None:
+    """None when the commit of a -git package's source cannot be known (its server is down)."""
     info = json.loads(get(f"https://aur.archlinux.org/rpc/v5/info?arg[]={name}"))["results"]
     if not info:
         raise RuntimeError(f"{name}: not in the AUR")
@@ -52,8 +67,10 @@ def aur_fingerprint(name: str) -> str:
         m = re.search(r"^\s*source = (?:[^:]+::)?git\+([^#\s]+)(?:#branch=(\S+))?", srcinfo, re.M)
         if m:
             ref = f"refs/heads/{m.group(2)}" if m.group(2) else "HEAD"
-            out = subprocess.run(["git", "ls-remote", m.group(1), ref], capture_output=True, text=True, timeout=60).stdout
-            fp += "@" + (out.split() or ["?"])[0][:12]
+            commit = head(m.group(1), ref, mirrors)
+            if commit is None:
+                return None
+            fp += "@" + commit
     return fp
 
 
@@ -77,8 +94,14 @@ def main() -> int:
     new, plan = {}, []
     for p in CONF["packages"]:
         if p.get("aur"):
-            source = aur_fingerprint(p["name"])
+            source = aur_fingerprint(p["name"], p.get("mirrors", {}))
             ref = ""
+            if source is None:
+                # Its source is unreachable: an outage is not a change, keep what we built last
+                print(f"{p['name']}: its source does not answer, keeping the last build", file=sys.stderr)
+                if p["name"] in old:
+                    new[p["name"]] = old[p["name"]]
+                continue
         else:
             ref = latest_tag(p["github"])
             source = ref
