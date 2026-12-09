@@ -28,6 +28,8 @@ jobs:
       - name: A clean Arch with a user
         run: |
           pacman -Syu --noconfirm --needed git sudo python github-cli
+          # As on an installed Arch (the container image comes without it; installers from 0.15 do it themselves)
+          pacman-key --init
           useradd -m tester
           echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/tester
 
