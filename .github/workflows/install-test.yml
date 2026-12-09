@@ -1,0 +1,84 @@
+name: Install test
+
+# Sylenara installed the way a new user does it: a clean Arch, a user with sudo, the latest release of the shell and
+# `./install.sh --yes`, which takes the packages from this repository. Then it checks what should be there. Weekly,
+# after a build that published packages (the Build workflow starts it), and by hand.
+on:
+  schedule:
+    - cron: "41 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/install-test.yml"
+
+concurrency:
+  group: install-test
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 120
+    steps:
+      - name: A clean Arch with a user
+        run: |
+          pacman -Syu --noconfirm --needed git sudo python github-cli
+          useradd -m tester
+          echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/tester
+
+      - name: The latest release of the shell
+        run: |
+          tag="$(curl -fsSIL -o /dev/null -w '%{url_effective}' https://github.com/iMacnucintosh/sylenara-shell/releases/latest)"
+          tag="${tag##*/}"
+          echo "release: $tag"
+          sudo -u tester git clone --quiet --depth 1 --branch "$tag" https://github.com/iMacnucintosh/sylenara-shell.git /home/tester/sylenara
+
+      - name: Install
+        # No login screen (it would replace the display manager of a real machine) and no browser (built from the AUR,
+        # long and not ours)
+        run: sudo -u tester -H bash -c 'cd ~/sylenara && ./install.sh --yes --no-login-screen --skip zen --verbose'
+
+      - name: Check
+        run: |
+          set -x
+          pacman -Q sylenara-shell-git sylenara-cli-git seeker-git things-git veo-git quickshell-git hyprland
+          pacman -Sl sylenara | head -3
+          home=/home/tester
+          grep -q '>>> sylenara' "$home/.config/hypr/hyprland.lua"
+          grep -q 'border_size = 0' "$home/.config/hypr/hyprland.lua"
+          test -s "$home/.config/sylenara/shell.json"
+          sudo -u tester -H bash -c 'command -v syl && syl --help >/dev/null'
+          sudo -u tester -H python3 /etc/xdg/quickshell/sylenara/scripts/setup-hyprland.py --check | tee /dev/stderr | grep -q '"already"'
+          # Running it again changes nothing
+          sudo -u tester -H bash -c 'cd ~/sylenara && ./install.sh --update --yes --no-login-screen' | tee /tmp/update.log
+          grep -qi "up to date" /tmp/update.log
+
+      - name: Report a failure
+        if: failure() && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          open="$(gh issue list --repo "$GITHUB_REPOSITORY" --label install-failed --state open --json number -q '.[0].number' || true)"
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "It failed again: $RUN"
+          else
+            gh label create install-failed --repo "$GITHUB_REPOSITORY" --color B60205 --description "Installing on a clean Arch failed" 2>/dev/null || true
+            gh issue create --repo "$GITHUB_REPOSITORY" --label install-failed --title "Installing on a clean Arch failed" \
+              --body "./install.sh --yes on a clean Arch failed: $RUN"
+          fi
+
+      - name: Close the failure report
+        if: success() && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          for n in $(gh issue list --repo "$GITHUB_REPOSITORY" --label install-failed --state open --json number -q '.[].number' || true); do
+            gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Installing again: $RUN"
+          done
