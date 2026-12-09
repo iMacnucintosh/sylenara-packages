@@ -56,6 +56,18 @@ bump_pkgrel() {
     echo "$name: $published is published, built as ${built%-*}-$rel"
 }
 
+# A source whose server does not answer is fetched from its mirror ("mirrors" in packages.json: URL prefix → mirror)
+use_mirrors() {
+    local pkg="$1" dir="$2" from to
+    while IFS=$'\t' read -r from to; do
+        [[ -n "$from" ]] || continue
+        grep -qF "$from" "$dir/PKGBUILD" || continue
+        timeout 60 git ls-remote --exit-code "${from%.git}.git" HEAD >/dev/null 2>&1 && continue
+        echo "::warning::$from does not answer, fetching from $to"
+        sed -i "s|$from|$to|g" "$dir/PKGBUILD"
+    done < <(jq -r '.mirrors // {} | to_entries[] | "\(.key)\t\(.value)"' <<< "$pkg")
+}
+
 work=/home/builder/build
 mkdir -p "$work" && chown builder: "$work"
 built=()
@@ -74,6 +86,7 @@ while read -r pkg; do
             "https://github.com/iMacnucintosh/$(jq -r .github <<< "$pkg").git" "$dir"
         sub="$dir/packaging"
     fi
+    use_mirrors "$pkg" "$sub"
     # Fetch and prepare first: a -git package works out its version there
     (cd "$sub" && sudo -u builder env SYLENARA_REF="$ref" makepkg --syncdeps --nobuild --noconfirm --needed)
     bump_pkgrel "$name" "$sub" "$ref"
